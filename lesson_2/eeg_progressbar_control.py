@@ -7,6 +7,7 @@ import time
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
 import numpy as np
+from scipy import signal, stats
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -22,23 +23,28 @@ BIPOLAR_CHANNELS = False
 TARGET_SERIAL = None
 EEG_SECONDS = 5
 PSD_MAX_HZ = 40
-ALPHA_LOW_HZ = 8
-ALPHA_HIGH_HZ = 13
-ALPHA_HISTORY_SECONDS = 20
-ALPHA_THRESHOLD = 6e-12
+BETA_LOW_HZ = 13
+BETA_HIGH_HZ = 30
+BETA_HISTORY_SECONDS = 20
+BETA_THRESHOLD = 1.9e-11
 PROGRESS_STEP_UP = 2
 PROGRESS_STEP_DOWN = 1
 UPDATE_MS = 100
+FILTER_LOW_HZ = 13
+FILTER_HIGH_HZ = 30
+ZSCORE_THRESHOLD = 3.0
+
 
 locator = None
 device = None
 channel_names = []
+resistance_values = {}
 eeg_buffers = []
 sample_rate = 250.0
 psd_frequencies = np.array([])
 psd_values = []
-alpha_times = deque()
-alpha_values = deque()
+beta_times = deque()
+beta_values = deque()
 progress = 0.0
 recording_started_at = 0.0
 device_found = threading.Event()
@@ -90,17 +96,33 @@ def on_eeg(_device, eeg):
             eeg_buffers[channel_index].append(value)
 
 
-def calculate_alpha_power(frequencies, spectra):
-    alpha_mask = (
-        (frequencies >= ALPHA_LOW_HZ)
-        & (frequencies <= ALPHA_HIGH_HZ)
+def filter_eeg(values):
+    nyquist = 0.5 * sample_rate
+    b, a = signal.butter(4, [FILTER_LOW_HZ / nyquist, FILTER_HIGH_HZ / nyquist], btype='band')
+    filtered_data = signal.filtfilt(b, a, values)
+
+    return signal.filtfilt(b, a, filtered_data)
+
+
+def remove_artifacts(data):
+    z_scores = np.abs(stats.zscore(data))
+    clean_data = data.copy()
+    clean_data[z_scores > ZSCORE_THRESHOLD] = np.nan
+
+    return clean_data
+
+
+def calculate_beta_power(frequencies, spectra):
+    beta_mask = (
+        (frequencies >= BETA_LOW_HZ)
+        & (frequencies <= BETA_HIGH_HZ)
     )
 
-    if np.count_nonzero(alpha_mask) < 2:
+    if np.count_nonzero(beta_mask) < 2:
         return 0.0
 
     channel_powers = [
-        np.trapezoid(spectrum[alpha_mask], frequencies[alpha_mask])
+        np.trapezoid(spectrum[beta_mask], frequencies[beta_mask])
         for spectrum in spectra
     ]
     return float(np.mean(channel_powers))
@@ -122,20 +144,27 @@ def on_psd(_device, psd):
         for channel_index in range(psd.get_channels_count())
     ]
 
-    alpha_power = calculate_alpha_power(psd_frequencies, psd_values)
+    beta_power = calculate_beta_power(psd_frequencies, psd_values)
     elapsed = time.monotonic() - recording_started_at
-    alpha_times.append(elapsed)
-    alpha_values.append(alpha_power)
+    beta_times.append(elapsed)
+    beta_values.append(beta_power)
 
-    while alpha_times and elapsed - alpha_times[0] > ALPHA_HISTORY_SECONDS:
-        alpha_times.popleft()
-        alpha_values.popleft()
+    while beta_times and elapsed - beta_times[0] > BETA_HISTORY_SECONDS:
+        beta_times.popleft()
+        beta_values.popleft()
 
-    if alpha_power >= ALPHA_THRESHOLD:
+    if beta_power >= BETA_THRESHOLD:
         progress += PROGRESS_STEP_UP
     else:
         progress -= PROGRESS_STEP_DOWN
     progress = float(np.clip(progress, 0, 100))
+
+
+def on_resistances(_device, resistances):
+    for index in range(len(resistances)):
+        name = resistances.get_channel_name(index)
+        value_kohm = resistances.get_value(index) / 1000
+        resistance_values[name] = value_kohm
 
 
 def wait_for(event, timeout):
@@ -164,7 +193,7 @@ def prepare_eeg_buffers():
 
     print("Частота дискретизации:", sample_rate, "Гц")
     print("Каналы:", ", ".join(channel_names))
-    print("Порог альфа-мощности:", ALPHA_THRESHOLD, "В²")
+    print("Порог бета-мощности:", BETA_THRESHOLD, "В²")
 
 
 def make_interface():
@@ -174,11 +203,11 @@ def make_interface():
         figsize=(11, 11),
         gridspec_kw={"height_ratios": [2, 2, 1.4, 0.6]},
     )
-    eeg_axis, psd_axis, alpha_axis, progress_axis = axes
+    eeg_axis, psd_axis, beta_axis, progress_axis = axes
     eeg_lines = [eeg_axis.plot([], [], label=name)[0] for name in channel_names]
     psd_lines = [psd_axis.plot([], [], label=name)[0] for name in channel_names]
-    alpha_line = alpha_axis.plot([], [], color="#4C78A8", linewidth=2)[0]
-    alpha_text = alpha_axis.text(0.99, 0.92, "", ha="right", transform=alpha_axis.transAxes)
+    beta_line = beta_axis.plot([], [], color="#4C78A8", linewidth=2)[0]
+    beta_text = beta_axis.text(0.99, 0.92, "", ha="right", transform=beta_axis.transAxes)
     progress_bar = progress_axis.barh(0, 0, color="#4C78A8", height=0.55)[0]
     progress_text = progress_axis.text(50, 0, "0 %", ha="center", va="center")
 
@@ -195,22 +224,22 @@ def make_interface():
     psd_axis.set_xlim(0, PSD_MAX_HZ)
     psd_axis.set_yscale("log")
     psd_axis.set_ylim(1e-15, 1e-6)
-    psd_axis.axvspan(ALPHA_LOW_HZ, ALPHA_HIGH_HZ, color="#F2CF5B", alpha=0.25)
+    psd_axis.axvspan(BETA_LOW_HZ, BETA_HIGH_HZ, color="#F2CF5B", alpha=0.25)
     psd_axis.grid(alpha=0.2)
     psd_axis.legend(loc="upper right", ncols=2)
 
-    alpha_axis.set_title("Средняя мощность альфа-ритма")
-    alpha_axis.set_xlabel("Время, с")
-    alpha_axis.set_ylabel("Мощность, В²")
-    alpha_axis.set_xlim(0, ALPHA_HISTORY_SECONDS)
-    alpha_axis.axhline(
-        ALPHA_THRESHOLD,
+    beta_axis.set_title("Средняя мощность бета-ритма")
+    beta_axis.set_xlabel("Время, с")
+    beta_axis.set_ylabel("Мощность, В²")
+    beta_axis.set_xlim(0, BETA_HISTORY_SECONDS)
+    beta_axis.axhline(
+        BETA_THRESHOLD,
         color="#E45756",
         linestyle="--",
         label="Порог",
     )
-    alpha_axis.grid(alpha=0.2)
-    alpha_axis.legend(loc="upper left")
+    beta_axis.grid(alpha=0.2)
+    beta_axis.legend(loc="upper left")
 
     progress_axis.set_title("Прогресс")
     progress_axis.set_xlim(0, 100)
@@ -222,8 +251,15 @@ def make_interface():
     def update(_frame):
         locator.update()
 
+        if resistance_values:
+            res_text = f"{np.mean(list(resistance_values.values()))} кОм"
+        else:
+            res_text = "нет данных"
+        eeg_axis.set_title(f"ЭЭГ (Средний импенданс: {res_text})")
+        
         for line, buffer in zip(eeg_lines, eeg_buffers):
-            values = np.asarray(buffer)
+            values = filter_eeg(np.asarray(buffer))
+            values = remove_artifacts(values)
             times = np.arange(-len(values), 0) / sample_rate
             line.set_data(times, values)
 
@@ -238,26 +274,26 @@ def make_interface():
             psd_axis.relim()
             psd_axis.autoscale_view(scalex=False, scaley=True)
 
-        if alpha_values:
-            times = np.asarray(alpha_times)
-            values = np.asarray(alpha_values)
-            alpha_line.set_data(times, values)
-            alpha_text.set_text(f"{values[-1]:.3e} В²")
-            alpha_axis.set_xlim(
-                max(0, times[-1] - ALPHA_HISTORY_SECONDS),
-                max(ALPHA_HISTORY_SECONDS, times[-1]),
+        if beta_values:
+            times = np.asarray(beta_times)
+            values = np.asarray(beta_values)
+            beta_line.set_data(times, values)
+            beta_text.set_text(f"{values[-1]:.3e} В²")
+            beta_axis.set_xlim(
+                max(0, times[-1] - BETA_HISTORY_SECONDS),
+                max(BETA_HISTORY_SECONDS, times[-1]),
             )
-            alpha_axis.relim()
-            alpha_axis.autoscale_view(scalex=False, scaley=True)
+            beta_axis.relim()
+            beta_axis.autoscale_view(scalex=False, scaley=True)
 
-            active = values[-1] >= ALPHA_THRESHOLD
+            active = values[-1] >= BETA_THRESHOLD
             progress_bar.set_color("#54A24B" if active else "#4C78A8")
 
         progress_bar.set_width(progress)
         progress_text.set_text(f"{progress:.0f} %")
         return eeg_lines + psd_lines + [
-            alpha_line,
-            alpha_text,
+            beta_line,
+            beta_text,
             progress_bar,
             progress_text,
         ]
@@ -289,6 +325,7 @@ def main():
     device.set_on_connection_status_changed(on_connection)
     device.set_on_eeg(on_eeg)
     device.set_on_psd(on_psd)
+    device.set_on_resistances(on_resistances)
 
     try:
         device.connect(bipolarChannels=BIPOLAR_CHANNELS)

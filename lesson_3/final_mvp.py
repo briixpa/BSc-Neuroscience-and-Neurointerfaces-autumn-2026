@@ -22,8 +22,11 @@ DEVICE_TYPE = DeviceType.Noise
 BIPOLAR_CHANNELS = False
 TARGET_SERIAL = None
 EEG_SECONDS = 5
-P2P_WINDOW_SECONDS = 0.5
-P2P_THRESHOLD = 0.00004
+ALPHA_LOW_HZ = 8
+ALPHA_HIGH_HZ = 13
+ALPHA_THRESHOLD = 6e-12
+PROGRESS_STEP_UP = 2
+PROGRESS_STEP_DOWN = 1
 UPDATE_MS = 100
 
 BLE_DEVICE_NAME = "neuro_car_red"
@@ -36,6 +39,7 @@ COMMAND_RESEND_SECONDS = 0.8
 locator = None
 device = None
 channel_names = []
+resistance_values = {}
 device_found = threading.Event()
 device_connected = threading.Event()
 eeg_received = threading.Event()
@@ -44,6 +48,8 @@ data_lock = threading.Lock()
 
 sample_rate = 250.0
 eeg_buffers = []
+current_alpha = 0.0
+current_progress = 0.0
 car = None
 drive_enabled_at = None
 last_car_direction = None
@@ -234,6 +240,56 @@ def on_eeg(_device, eeg):
     eeg_received.set()
 
 
+def calculate_alpha_power(frequencies, spectra):
+    alpha_mask = (
+        (frequencies >= ALPHA_LOW_HZ)
+        & (frequencies <= ALPHA_HIGH_HZ)
+    )
+
+    if np.count_nonzero(alpha_mask) < 2:
+        return 0.0
+
+    channel_powers = [
+        np.trapezoid(spectrum[alpha_mask], frequencies[alpha_mask])
+        for spectrum in spectra
+    ]
+    return float(np.mean(channel_powers))
+
+
+def on_psd(_device, psd):
+    global current_alpha, current_progress
+
+    frequencies_count = psd.get_frequencies_count()
+    psd_frequencies = np.array([
+        psd.get_frequency(index)
+        for index in range(frequencies_count)
+    ])
+    psd_values = [
+        np.array([
+            psd.get_psd(channel_index, frequency_index)
+            for frequency_index in range(frequencies_count)
+        ])
+        for channel_index in range(psd.get_channels_count())
+    ]
+
+    alpha_power = calculate_alpha_power(psd_frequencies, psd_values)
+    with data_lock:
+        current_alpha = alpha_power
+        if alpha_power >= ALPHA_THRESHOLD:
+            current_progress += PROGRESS_STEP_UP
+        else:
+            current_progress -= PROGRESS_STEP_DOWN
+        current_progress = float(np.clip(current_progress, 0, 100))
+
+
+def on_resistances(_device, resistances):
+    with data_lock:
+        for index in range(len(resistances)):
+            name = resistances.get_channel_name(index)
+            value_kohm = resistances.get_value(index) / 1000
+            resistance_values[name] = value_kohm
+
+
 def wait_for(event, timeout):
     deadline = time.monotonic() + timeout
 
@@ -292,7 +348,7 @@ def make_interface():
         gridspec_kw={"height_ratios": [3, 2, 1]},
         constrained_layout=True,
     )
-    eeg_axis, p2p_axis, progress_axis = axes
+    eeg_axis, alpha_axis, progress_axis = axes
 
     eeg_lines = [
         eeg_axis.plot([], [], linewidth=1.2, label=names[index])[0]
@@ -302,15 +358,15 @@ def make_interface():
     eeg_axis.set_xlim(-EEG_SECONDS, 0)
     eeg_axis.legend(loc="upper right", ncols=len(eeg_lines))
 
-    p2p_line, = p2p_axis.plot([], [], linewidth=2, color="#2563eb")
-    threshold_line = p2p_axis.axhline(
-        P2P_THRESHOLD,
+    alpha_line, = alpha_axis.plot([], [], linewidth=2, color="#2563eb")
+    threshold_line = alpha_axis.axhline(
+        ALPHA_THRESHOLD,
         color="#dc2626",
         linestyle="--",
         label="Порог",
     )
-    p2p_axis.set(title="Peak-to-peak", ylabel="Амплитуда", xlabel="Время, с")
-    p2p_axis.legend(loc="upper right")
+    alpha_axis.set(title="Средняя мощность альфа-ритма", ylabel="Мощность, В²", xlabel="Время, с")
+    alpha_axis.legend(loc="upper right")
 
     progress_axis.barh([0], [100], height=0.55, color="#e2e8f0")
     progress_bar = progress_axis.barh([0], [0], height=0.55, color="#2563eb")[0]
@@ -322,15 +378,23 @@ def make_interface():
         axis.grid(alpha=0.2)
         axis.spines[["top", "right"]].set_visible(False)
 
-    p2p_times = deque(maxlen=1000)
-    p2p_values = deque(maxlen=1000)
+    alpha_times = deque(maxlen=1000)
+    alpha_values = deque(maxlen=1000)
     started_at = time.monotonic()
-    progress = 0
 
     def update(_frame):
-        nonlocal progress
 
         channels, names, rate = copy_eeg()
+        with data_lock:
+            alpha = current_alpha
+            progress = current_progress
+
+        if resistance_values:
+            res_text = f"{np.mean(list(resistance_values.values()))} кОм"
+        else:
+            res_text = "нет данных"
+        eeg_axis.set_title(f"ЭЭГ (Средний импенданс: {res_text})")
+
         all_eeg = []
 
         for line, values in zip(eeg_lines, channels):
@@ -343,39 +407,26 @@ def make_interface():
             padding = max((high - low) * 0.1, np.finfo(float).eps)
             eeg_axis.set_ylim(low - padding, high + padding)
 
-        window_size = int(rate * P2P_WINDOW_SECONDS)
-        if any(len(values) < window_size for values in channels):
-            return eeg_lines
-
-        p2p_by_channel = [float(np.ptp(values[-window_size:])) for values in channels]
-        p2p = max(p2p_by_channel)
         now = time.monotonic()
         elapsed = now - started_at
 
-        p2p_times.append(elapsed)
-        p2p_values.append(p2p)
-        p2p_line.set_data(p2p_times, p2p_values)
-        p2p_axis.set_xlim(max(0, elapsed - 20), max(20, elapsed))
+        alpha_times.append(elapsed)
+        alpha_values.append(alpha)
+        alpha_line.set_data(alpha_times, alpha_values)
+        alpha_axis.set_xlim(max(0, elapsed - 20), max(20, elapsed))
 
-        active = p2p > P2P_THRESHOLD
-        progress = np.clip(progress + (2 if active else -1), 0, 100)
+        active = alpha > ALPHA_THRESHOLD
         progress_bar.set_color("#16a34a" if active else "#2563eb")
         progress_text.set_text(f"{progress:.0f}%")
         progress_bar.set_width(progress)
 
         drive_car("F" if active else "B")
 
-        y_max = max(max(p2p_values), P2P_THRESHOLD, np.finfo(float).eps)
-        p2p_axis.set_ylim(0, y_max * 1.25)
-        p2p_axis.set_title(
-            "Peak-to-peak   "
-            + "  ".join(
-                f"{name} {value:.2e}"
-                for name, value in zip(names, p2p_by_channel)
-            )
-        )
+        y_max = max(max(alpha_values), ALPHA_THRESHOLD, np.finfo(float).eps)
+        alpha_axis.set_ylim(0, y_max * 1.25)
+        alpha_axis.set_title(f"Средняя мощность альфа-ритма: {alpha} В²")
 
-        return [*eeg_lines, p2p_line, threshold_line, progress_bar, progress_text]
+        return [*eeg_lines, alpha_line, threshold_line, progress_bar, progress_text]
 
     return figure, update
 
@@ -406,6 +457,8 @@ def main():
 
         device.set_on_connection_status_changed(on_connection)
         device.set_on_eeg(on_eeg)
+        device.set_on_psd(on_psd)
+        device.set_on_resistances(on_resistances)
 
         try:
             device.connect(bipolarChannels=BIPOLAR_CHANNELS)

@@ -16,9 +16,9 @@ from CapsuleSDK.Device import Device, Device_Connection_Status
 from CapsuleSDK.DeviceLocator import DeviceLocator
 from CapsuleSDK.DeviceType import DeviceType
 
-DEVICE_TYPE = DeviceType.Band
+DEVICE_TYPE = DeviceType.Noise
 BIPOLAR_CHANNELS = False
-TARGET_SERIAL = "822589"
+TARGET_SERIAL = None
 EEG_SECONDS = 5
 P2P_WINDOW_SECONDS = 0.5
 P2P_THRESHOLD = 0.0001

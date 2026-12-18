@@ -6,6 +6,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import numpy as np
+
 from CapsuleSDK.Capsule import Capsule, Capsule_Log_Level
 from CapsuleSDK.Device import Device, Device_Connection_Status
 from CapsuleSDK.DeviceLocator import DeviceLocator
@@ -89,6 +91,7 @@ def on_psd(_device, psd):
     last_printed_at = now
 
     print("\nPSD")
+    freqs = np.array(frequencies)
 
     for channel_index in range(psd.get_channels_count()):
         values = [
@@ -96,10 +99,16 @@ def on_psd(_device, psd):
             for frequency_index in range(len(frequencies))
         ]
         peak_index = max(range(len(values)), key=values.__getitem__)
+
+        vals = np.array(values)
+        alpha = np.trapezoid(vals[(freqs >= 8) & (freqs <= 13)], freqs[(freqs >= 8) & (freqs <= 13)])
+        beta = np.trapezoid(vals[(freqs >= 13) & (freqs <= 30)], freqs[(freqs >= 13) & (freqs <= 30)])
+
         print(
             f"{channel_names[channel_index]}: "
             f"пик {frequencies[peak_index]:.1f} Гц, "
-            f"PSD {values[peak_index]:.3e} В²"
+            f"PSD {values[peak_index]:.3e} В² | "
+            f"alpha {alpha} В², beta {beta} В²"
         )
 
 
